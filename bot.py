@@ -9,7 +9,7 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
-API_KEY = os.getenv("API_SPORTS_KEY")
+API_KEY = os.getenv("SPORTS_API_KEY")
 
 conn = sqlite3.connect("tips.db", check_same_thread=False)
 conn.execute("""CREATE TABLE IF NOT EXISTS tips (
@@ -66,7 +66,9 @@ async def handle_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 async def check_results(context: ContextTypes.DEFAULT_TYPE):
     try:
-        if not API_KEY: return
+        if not API_KEY: 
+            logger.warning("Brak SPORTS_API_KEY")
+            return
         rows = conn.execute("SELECT id,msg_id,chat_id,home,away,side,line,odds,created_at FROM tips WHERE settled=0").fetchall()
         logger.info(f"Do sprawdzenia: {len(rows)}")
         for r in rows:
@@ -100,7 +102,7 @@ def main():
     sch = AsyncIOScheduler()
     sch.add_job(check_results, "interval", minutes=25, args=[app])
     sch.start()
-    logger.info("Bot startuje...")
+    logger.info("Bot startuje z rozliczaniem...")
     app.run_polling()
 
 if __name__ == "__main__":
