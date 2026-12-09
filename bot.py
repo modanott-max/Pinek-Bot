@@ -103,8 +103,7 @@ async def check_results(context: ContextTypes.DEFAULT_TYPE):
     logger.info(f"Do sprawdzenia: {len(rows)}")
     for r in rows:
         tip_id, msg_id, chat_id, sport, home, away, bet_type, selection, line, odds, created_at = r
-        if datetime.utcnow() - datetime.fromisoformat(created_at) < timedelta(hours=2):
-            continue
+        # USUNIĘTO czekanie 2 godzin – sprawdza od razu
 
         base = "https://v1.basketball.api-sports.io/games"
         if sport == "football":
@@ -112,7 +111,7 @@ async def check_results(context: ContextTypes.DEFAULT_TYPE):
         elif sport == "tennis":
             base = "https://v1.tennis.api-sports.io/games"
 
-        dates = [(datetime.utcnow() - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(3)]
+        dates = [(datetime.utcnow() - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(4)]
         found = False
         for date in dates:
             try:
@@ -132,8 +131,8 @@ async def check_results(context: ContextTypes.DEFAULT_TYPE):
                     else:
                         api_home = g["teams"]["home"]["name"]
                         api_away = g["teams"]["away"]["name"]
-                        hs = g["scores"]["home"]["total"] if "scores" in g else g.get("scores", {}).get("home")
-                        aws = g["scores"]["away"]["total"] if "scores" in g else g.get("scores", {}).get("away")
+                        hs = g["scores"]["home"]["total"] if "scores" in g else None
+                        aws = g["scores"]["away"]["total"] if "scores" in g else None
 
                     if hs is None or aws is None: continue
                     if teams_match(home, away, api_home, api_away):
@@ -155,9 +154,9 @@ def main():
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(MessageHandler(filters.UpdateType.CHANNEL_POST, handle_channel_post))
     sch = AsyncIOScheduler()
-    sch.add_job(check_results, "interval", minutes=25, args=[app])
+    sch.add_job(check_results, "interval", minutes=15, args=[app])
     sch.start()
-    logger.info("Bot startuje z pełnym rozliczaniem...")
+    logger.info("Bot startuje – sprawdza od razu...")
     app.run_polling()
 
 if __name__ == "__main__":
