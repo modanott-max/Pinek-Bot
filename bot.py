@@ -1,4 +1,4 @@
- import os
+import os
 import re
 import logging
 import sqlite3
@@ -13,7 +13,6 @@ logger = logging.getLogger(__name__)
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 API_KEY = os.getenv("API_SPORTS_KEY")
-CHANNEL = os.getenv("CHANNEL", "PinekCopyResult")
 
 conn = sqlite3.connect("tips.db", check_same_thread=False)
 conn.execute("""
@@ -91,7 +90,7 @@ def settle_ah(side: str, line: float, home_score: int, away_score: int):
             return "LOSS"
         else:
             return "PUSH"
-    else:  # away
+    else:
         adjusted = away_score + line
         if adjusted > home_score:
             return "WIN"
@@ -129,86 +128,74 @@ async def handle_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE
         logger.error(f"Błąd zapisu: {e}")
 
 async def check_results(context: ContextTypes.DEFAULT_TYPE):
-    if not API_KEY:
-        logger.warning("Brak API_SPORTS_KEY")
-        return
+    try:
+        if not API_KEY:
+            logger.warning("Brak API_SPORTS_KEY")
+            return
 
-    rows = conn.execute(
-        "SELECT id, msg_id, chat_id, home, away, side, line, odds, created_at FROM tips WHERE settled = 0"
-    ).fetchall()
+        rows = conn.execute(
+            "SELECT id, msg_id, chat_id, home, away, side, line, odds, created_at FROM tips WHERE settled = 0"
+        ).fetchall()
 
-    logger.info(f"Do sprawdzenia tipów: {len(rows)}")
+        logger.info(f"Do sprawdzenia tipów: {len(rows)}")
 
-    for row in rows:
-        tip_id, msg_id, chat_id, home, away, side, line, odds, created_at = row
+        for row in rows:
+            tip_id, msg_id, chat_id, home, away, side, line, odds, created_at = row
 
-        created = datetime.fromisoformat(created_at)
-        if datetime.utcnow() - created < timedelta(hours=2):
-            continue  # za wcześnie
+            created = datetime.fromisoformat(created_at)
+            if datetime.utcnow() - created < timedelta(hours=2):
+                continue
 
-        # Sprawdź mecze z ostatnich 2 dni
-        dates = [(datetime.utcnow() - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(3)]
+            dates = [(datetime.utcnow() - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(3)]
 
-        found = False
-        for date in dates:
-            try:
-                url = "https://v1.basketball.api-sports.io/games"
-                headers = {"x-apisports-key": API_KEY}
-                params = {"date": date}
-                resp = requests.get(url, headers=headers, params=params, timeout=15)
-                data = resp.json()
+            found = False
+            for date in dates:
+                try:
+                    url = "https://v1.basketball.api-sports.io/games"
+                    headers = {"x-apisports-key": API_KEY}
+                    params = {"date": date}
+                    resp = requests.get(url, headers=headers, params=params, timeout=20)
+                    data = resp.json()
 
-                if data.get("errors") or not data.get("response"):
-                    continue
-
-                for game in data["response"]:
-                    status = game.get("status", {}).get("short")
-                    if status not in ("FT", "AOT"):
+                    if data.get("errors") or not data.get("response"):
                         continue
 
-                    api_home = game["teams"]["home"]["name"]
-                    api_away = game["teams"]["away"]["name"]
-                    home_score = game["scores"]["home"]["total"]
-                    away_score = game["scores"]["away"]["total"]
+                    for game in data["response"]:
+                        status = game.get("status", {}).get("short")
+                        if status not in ("FT", "AOT"):
+                            continue
 
-                    if teams_match(home, away, api_home, api_away):
-                        result = settle_ah(side, line, home_score, away_score)
-                        emoji = "✅" if result == "WIN" else "❌" if result == "LOSS" else "🟡"
-                        result_text = f"{emoji} {result}\nScore: {home_score}-{away_score}\n{side.upper()} {line:+.1f} @ {odds}"
+                        api_home = game["teams"]["home"]["name"]
+                        api_away = game["teams"]["away"]["name"]
+                        home_score = game["scores"]["home"]["total"]
+                        away_score = game["scores"]["away"]["total"]
 
-                        await context.bot.send_message(
-                            chat_id=chat_id,
-                            text=result_text,
-                            reply_to_message_id=msg_id
-                        )
+                        if teams_match(home, away, api_home, api_away):
+                            result = settle_ah(side, line, home_score, away_score)
+                            emoji = "✅" if result == "WIN" else "❌" if result == "LOSS" else "🟡"
+                            result_text = f"{emoji} {result}\nScore: {home_score}-{away_score}\n{side.upper()} {line:+.1f} @ {odds}"
 
-                        conn.execute(
-                            "UPDATE tips SET settled = 1, result_text = ? WHERE id = ?",
-                            (result_text, tip_id)
-                        )
-                        conn.commit()
-                        logger.info(f"Rozliczono tip {tip_id}: {result}")
-                        found = True
+                            await context.bot.send_message(
+                                chat_id=chat_id,
+                                text=result_text,
+                                reply_to_message_id=msg_id
+                            )
+
+                            conn.execute(
+                                "UPDATE tips SET settled = 1, result_text = ? WHERE id = ?",
+                                (result_text, tip_id)
+                            )
+                            conn.commit()
+                            logger.info(f"Rozliczono tip {tip_id}: {result}")
+                            found = True
+                            break
+
+                    if found:
                         break
-
-                if found:
-                    break
-            except Exception as e:
-                logger.error(f"Błąd API: {e}")
+                except Exception as e:
+                    logger.error(f"Błąd przy sprawdzaniu daty {date}: {e}")
+    except Exception as e:
+        logger.error(f"Krytyczny błąd w check_results: {e}")
 
 def main():
-    if not BOT_TOKEN:
-        raise ValueError("Brak BOT_TOKEN")
-
-    app = Application.builder().token(BOT_TOKEN).build()
-    app.add_handler(MessageHandler(filters.UpdateType.CHANNEL_POST, handle_channel_post))
-
-    scheduler = AsyncIOScheduler()
-    scheduler.add_job(check_results, "interval", minutes=25, args=[app])
-    scheduler.start()
-
-    logger.info("Bot startuje z rozliczaniem...")
-    app.run_polling()
-
-if __name__ == "__main__":
-    main()
+    if not BOT
