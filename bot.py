@@ -28,7 +28,7 @@ def parse_tip(text):
     if not teams: return None
     home, away = teams.group(1).strip(), teams.group(2).strip()
 
-    # Asian Handicap (koszykówka, tenis, piłka)
+    # Asian Handicap
     ah = re.search(r"(Asian Handicap|Handicap)\s+([\d.]+)", text, re.I)
     if ah:
         line = float(ah.group(2))
@@ -36,9 +36,6 @@ def parse_tip(text):
             return {"sport":sport,"home":home,"away":away,"bet_type":"ah","selection":"away","line":-line,"odds":extract_odds(text,"away")}
         if re.search(r"home\s*\([-+]?[\d.]+\)\s*:.*?→.*?[🔻▼]", text, re.I|re.S):
             return {"sport":sport,"home":home,"away":away,"bet_type":"ah","selection":"home","line":line,"odds":extract_odds(text,"home")}
-        # tenis często ma Player1 / Player2
-        if re.search(r"player.?2|away", text, re.I) and re.search(r"[🔻▼]", text):
-            return {"sport":sport,"home":home,"away":away,"bet_type":"ah","selection":"away","line":-line,"odds":extract_odds(text,"away")}
 
     # Over/Under
     ou = re.search(r"(over|under)\s*([\d.,]+).*?[🔻▼]", text, re.I)
@@ -50,6 +47,11 @@ def parse_tip(text):
     return None
 
 def extract_odds(text, keyword):
+    # bierze kurs PRZED strzałką (opening odds)
+    m = re.search(rf"{keyword}.*?(\d+[,.]\d+)\s*→", text, re.I)
+    if m:
+        return float(m.group(1).replace(",", "."))
+    # fallback – po strzałce
     m = re.search(rf"{keyword}.*?→\s*([\d,]+)", text, re.I)
     return float(m.group(1).replace(",", ".")) if m else 1.85
 
@@ -77,13 +79,12 @@ async def handle_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE
                      (message.message_id, message.chat_id, tip["sport"], tip["home"], tip["away"],
                       tip["bet_type"], tip["selection"], tip["line"], tip["odds"], datetime.utcnow().isoformat()))
         conn.commit()
-        logger.info(f"Zapisano {tip['sport']}: {desc}")
+        logger.info(f"Zapisano {tip['sport']}: {desc} @ {tip['odds']}")
     except Exception as e: logger.error(e)
 
 async def check_results(context: ContextTypes.DEFAULT_TYPE):
-    logger.info("Sprawdzanie wyników (rozszerzone)...")
-    # Tutaj w kolejnej wersji dodamy pełne rozliczanie dla wszystkich sportów
-    # Na razie bot zapisuje tipy – rozliczanie koszykówki można włączyć osobno
+    logger.info("Sprawdzanie wyników...")
+    # Pełne rozliczanie dodamy w następnej wersji
 
 def main():
     if not BOT_TOKEN: raise ValueError("Brak BOT_TOKEN")
@@ -92,7 +93,7 @@ def main():
     sch = AsyncIOScheduler()
     sch.add_job(check_results, "interval", minutes=30, args=[app])
     sch.start()
-    logger.info("Bot startuje (koszykówka + piłka + tenis)...")
+    logger.info("Bot startuje (opening odds)...")
     app.run_polling()
 
 if __name__ == "__main__":
