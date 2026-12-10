@@ -7,6 +7,9 @@ from telegram import Update
 from telegram.ext import Application, MessageHandler, filters, ContextTypes
 
 logging.basicConfig(level=logging.INFO)
+# biblioteka httpx zapisuje w logach pełne adresy zapytań, a w nich jest token bota - wyciszamy to
+for _name in ("httpx", "httpcore", "telegram"):
+    logging.getLogger(_name).setLevel(logging.WARNING)
 log = logging.getLogger("tipsbot")
 
 # ---------------------------------------------------------------- USTAWIENIA
@@ -21,6 +24,7 @@ EMOJI = {"WIN": os.getenv("EMOJI_WIN", "🟢"),
          "VOID": os.getenv("EMOJI_VOID", "🟠"),
          "LOSS": os.getenv("EMOJI_LOSS", "🔴")}
 LABELS = {"WIN": "WIN", "VOID": "VOID (zwrot)", "LOSS": "LOSS"}
+_diag = {"check": None, "api_error": None}   # do komendy "status"
 
 # Ochrona limitu darmowego API-Sports (ok. 100 zapytań dziennie; zmienisz w Railway, jeśli masz inny plan)
 API_DAILY_LIMIT = int(os.getenv("API_DAILY_LIMIT", "90"))   # tyle zapytań dziennie bot wykona maksymalnie
@@ -235,6 +239,7 @@ def fetch_apisports(sport, date):
     data = r.json()
     if data.get("errors"):
         log.warning("API-Sports errors: %s", data["errors"])
+        _diag["api_error"] = str(data["errors"])[:200]
     out = []
     for g in data.get("response", []):
         try:
@@ -437,9 +442,12 @@ async def on_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = msg.text or msg.caption
     log.info("Post z kanału: id=%s username=%s", msg.chat_id, msg.chat.username)
 
-    if chat_matches(msg.chat, TARGET):          # na kanale docelowym reagujemy tylko na ręczny wynik
+    if chat_matches(msg.chat, TARGET):          # na kanale docelowym: "status" albo ręczny wynik
         try:
-            await manual_result(msg, context)
+            if (text or "").strip().lower() in ("status", "/status"):
+                await send_status(context)
+            else:
+                await manual_result(msg, context)
         except Exception:
             log.exception("Błąd przy ręcznym rozliczeniu")
         return
@@ -480,8 +488,25 @@ async def reply(context, target_msg_id, text, tip_id=None):
     return sent
 
 
+async def send_status(context):
+    """Po wpisaniu na kanale słowa 'status' bot pokazuje, co u niego słychać (bez zaglądania w logi)."""
+    open_n = db.execute("SELECT COUNT(*) FROM tips3 WHERE settled = 0").fetchone()[0]
+    done_n = db.execute("SELECT COUNT(*) FROM tips3 WHERE settled = 1").fetchone()[0]
+    lines = ["🔧 Status bota",
+             f"Klucz API-Sports: {'ustawiony' if API_KEY else 'BRAK (dodaj SPORTS_API_KEY w Railway)'}",
+             f"Baza: {DB_PATH} | rozliczone: {done_n} | czekają: {open_n}",
+             f"Zapytania API-Sports dziś: {_calls['n']}/{API_DAILY_LIMIT}",
+             f"Ostatnie sprawdzanie: {_diag['check'] or 'jeszcze nie było'}",
+             f"Ostatni błąd API: {_diag['api_error'] or 'brak'}"]
+    for home, away, sport, probed, tries in db.execute(
+            "SELECT home, away, sport, probed, tries FROM tips3 WHERE settled = 0 ORDER BY id DESC LIMIT 8"):
+        lines.append(f"• {home} vs {away} ({sport}), sprawdzone od razu: {'tak' if probed else 'nie'}, prób: {tries}")
+    await context.bot.send_message(chat_id=TARGET, text="\n".join(lines))
+
+
 async def check_results(context: ContextTypes.DEFAULT_TYPE):
     now = datetime.now(timezone.utc)
+    _diag["check"] = now.strftime("%Y-%m-%d %H:%M UTC")
     rows = db.execute(
         "SELECT id, target_msg_id, sport, home, away, bet_type, selection, line, odds, unit, "
         "start_at, tries, next_check, hint, probed FROM tips3 WHERE settled = 0").fetchall()
@@ -508,6 +533,7 @@ async def check_results(context: ContextTypes.DEFAULT_TYPE):
                 continue
 
             if sport != "tennis" and not API_KEY:
+                log.warning("Brak SPORTS_API_KEY w Railway - nie mogę szukać wyniku: %s vs %s", home, away)
                 continue
 
             # w które dni szukać: dzień startu, a jeśli w poście była data, to ona i dzień przed/po
@@ -581,6 +607,7 @@ def main():
     if TARGET is None:
         raise ValueError("Brak TARGET_CHAT_ID w zmiennych Railway (np. @nazwa_kanalu)")
     log.info("Baza: %s | źródło: %s | cel: %s", DB_PATH, SOURCE or "każdy inny kanał", TARGET)
+    log.info("Klucz API-Sports: %s", "ustawiony" if API_KEY else "BRAK - piłka i koszykówka nie będą rozliczane")
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(MessageHandler(filters.UpdateType.CHANNEL_POST, on_channel_post))
     app.job_queue.run_repeating(check_results, interval=300, first=30)
