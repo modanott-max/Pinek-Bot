@@ -396,17 +396,21 @@ async def manual_result(msg, context):
         tip_id, tmsg, home, away, bet_type, sel, line, odds, unit = row
     else:
         # wiadomości nie ma w bazie (np. baza zniknęła po restarcie): odczytujemy typ z tekstu wiadomości bota
-        m = TIP_MSG.match(rep.text or "")
-        if not m:
-            log.info("Wynik ręczny: odpowiedź nie dotyczy wiadomości bota z typem")
+        t = parse_tip(rep.text or rep.caption or "")          # pełny typ z kanału
+        m = None if t else TIP_MSG.match(rep.text or "")       # albo skrócona wiadomość bota
+        if not t and not m:
+            log.info("Wynik ręczny: odpowiedź nie dotyczy typu")
             await context.bot.send_message(
                 chat_id=TARGET, reply_to_message_id=msg.message_id, allow_sending_without_reply=True,
-                text="⚠️ Nie rozpoznaję tej wiadomości. Odpowiedz (Reply) na wiadomość bota z typem, "
-                     "np. „HOME -13.5 @ 2.18”.")
+                text="⚠️ Nie rozpoznaję tej wiadomości. Odpowiedz (Reply) na post z typem.")
             return
-        sel, line, unit = m.group(1).lower(), float(m.group(2)), ("sets" if m.group(3) else "main")
-        odds, home, away = float(m.group(4)), m.group(5).strip(), m.group(6).strip()
-        bet_type = "ah" if sel in ("home", "away") else "ou"
+        if t:
+            sel, line, unit, odds = t["selection"], t["line"], t["unit"], t["odds"]
+            home, away, bet_type = t["home"], t["away"], t["bet_type"]
+        else:
+            sel, line, unit = m.group(1).lower(), float(m.group(2)), ("sets" if m.group(3) else "main")
+            odds, home, away = float(m.group(4)), m.group(5).strip(), m.group(6).strip()
+            bet_type = "ah" if sel in ("home", "away") else "ou"
         tmsg = rep.message_id
         ts = datetime.now(timezone.utc).isoformat()
         cur = db.execute(
@@ -443,41 +447,58 @@ async def on_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE):
     log.info("Post z kanału: id=%s username=%s", msg.chat_id, msg.chat.username)
 
     when = datetime.now(timezone.utc).strftime("%H:%M UTC")
-    if chat_matches(msg.chat, TARGET):          # na kanale docelowym: "status" albo ręczny wynik
+    chan = msg.chat.username or msg.chat_id
+    from_target = chat_matches(msg.chat, TARGET)
+    if from_target:
+        # Na kanale docelowym: "status", ręczny wynik (odpowiedź kolorowym znakiem) albo typ do rozliczenia.
         try:
             if (text or "").strip().lower() in ("status", "/status"):
                 await send_status(context)
-            else:
-                _diag["post"] = f"{when}, kanał docelowy (typy trzeba wklejać na kanał ŹRÓDŁOWY)"
+                return
+            if msg.reply_to_message:
+                _diag["post"] = f"{when}, kanał docelowy, odpowiedź na post (ręczny wynik)"
                 await manual_result(msg, context)
+                return
         except Exception:
-            log.exception("Błąd przy ręcznym rozliczeniu")
-        return
-    if SOURCE is not None and not chat_matches(msg.chat, SOURCE):
-        _diag["post"] = f"{when}, kanał {msg.chat.username or msg.chat_id}, pominięty (inny niż SOURCE_CHAT_ID)"
+            log.exception("Błąd przy obsłudze posta na kanale docelowym")
+            return
+    elif SOURCE is None or not chat_matches(msg.chat, SOURCE):
+        _diag["post"] = f"{when}, kanał {chan}, pominięty (bot czyta typy z kanału docelowego, a SOURCE_CHAT_ID to inny)"
         return
 
     urls = [unquote_plus(e.url) for e in (msg.entities or msg.caption_entities or []) if getattr(e, "url", None)]
     tip = parse_tip(text, " ".join(urls))
-    chan = msg.chat.username or msg.chat_id
     if not tip:
         log.info("Nie rozpoznano typu w tym poście")
         sample = (text or "(brak tekstu - to zdjęcie albo plik?)")[:70].replace("\n", " / ")
         _diag["post"] = f"{when}, kanał {chan}, NIE rozpoznano typu. Początek posta: {sample}"
         return
-    _diag["post"] = f"{when}, kanał {chan}, typ rozpoznany"
+
+    # ten sam typ mógł wpaść z dwóch kanałów albo jako powtórny alert - nie rozliczamy go dwa razy
+    since = (datetime.now(timezone.utc) - timedelta(hours=12)).isoformat()
+    dup = db.execute(
+        "SELECT 1 FROM tips3 WHERE settled = 0 AND home = ? AND away = ? AND bet_type = ? AND selection = ? "
+        "AND line = ? AND created_at > ?",
+        (tip["home"], tip["away"], tip["bet_type"], tip["selection"], tip["line"], since)).fetchone()
+    if dup:
+        _diag["post"] = f"{when}, kanał {chan}, typ rozpoznany, ale ten sam typ już czeka na wynik (pominięto duplikat)"
+        return
+    _diag["post"] = f"{when}, kanał {chan}, typ rozpoznany" + (" (rozliczę go pod tym postem)" if from_target else "")
 
     now = datetime.now(timezone.utc)
     start_at = tip["start_at"] or (now + tip["start_in"])
     out = (f"{describe(tip['bet_type'], tip['selection'], tip['line'], tip['unit'])} @ {tip['odds']}\n"
            f"{tip['home']} vs {tip['away']}")
     try:
-        sent = await context.bot.send_message(chat_id=TARGET, text=out)
+        if from_target:
+            anchor = msg.message_id      # typ już jest na kanale docelowym: wynik pojawi się jako odpowiedź pod nim
+        else:
+            anchor = (await context.bot.send_message(chat_id=TARGET, text=out)).message_id
         db.execute(
             """INSERT INTO tips3 (source_msg_id, target_msg_id, sport, home, away, bet_type,
                selection, line, odds, unit, created_at, start_at, next_check, hint)
                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (msg.message_id, sent.message_id, tip["sport"], tip["home"], tip["away"],
+            (msg.message_id, anchor, tip["sport"], tip["home"], tip["away"],
              tip["bet_type"], tip["selection"], tip["line"], tip["odds"], tip["unit"],
              now.isoformat(), start_at.isoformat(), None, tip["hint"]))
         db.commit()
@@ -501,6 +522,7 @@ async def send_status(context):
     done_n = db.execute("SELECT COUNT(*) FROM tips3 WHERE settled = 1").fetchone()[0]
     lines = ["🔧 Status bota",
              f"Klucz API-Sports: {'ustawiony' if API_KEY else 'BRAK (dodaj SPORTS_API_KEY w Railway)'}",
+             f"Typy czytam z: kanał docelowy{' + ' + str(SOURCE) if SOURCE is not None else ''}",
              f"Baza: {DB_PATH} | rozliczone: {done_n} | czekają: {open_n}",
              f"Zapytania API-Sports dziś: {_calls['n']}/{API_DAILY_LIMIT}",
              f"Ostatnie sprawdzanie: {_diag['check'] or 'jeszcze nie było'}",
@@ -614,7 +636,7 @@ def main():
         raise ValueError("Brak BOT_TOKEN w zmiennych Railway")
     if TARGET is None:
         raise ValueError("Brak TARGET_CHAT_ID w zmiennych Railway (np. @nazwa_kanalu)")
-    log.info("Baza: %s | źródło: %s | cel: %s", DB_PATH, SOURCE or "każdy inny kanał", TARGET)
+    log.info("Baza: %s | typy czytam z kanału docelowego %s i źródła: %s", DB_PATH, TARGET, SOURCE or "brak")
     log.info("Klucz API-Sports: %s", "ustawiony" if API_KEY else "BRAK - piłka i koszykówka nie będą rozliczane")
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(MessageHandler(filters.UpdateType.CHANNEL_POST, on_channel_post))
