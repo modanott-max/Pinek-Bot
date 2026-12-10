@@ -19,116 +19,225 @@ conn.execute("""CREATE TABLE IF NOT EXISTS tips (
     created_at TEXT, settled INTEGER DEFAULT 0, profit REAL DEFAULT 0)""")
 conn.commit()
 
-def parse_tip(text):
-    if not text: return None
+def parse_tip(text: str):
+    if not text:
+        return None
+
     sport = "basketball"
-    if re.search(r"soccer|football|pilka|liga", text, re.I): sport = "football"
-    elif re.search(r"tennis", text, re.I): sport = "tennis"
+    if re.search(r"soccer|football|pilka|liga", text, re.I):
+        sport = "football"
+    elif re.search(r"tennis", text, re.I):
+        sport = "tennis"
+
     teams = re.search(r"Teams:\s*(.+?)\s*-\s*(.+?)(?:\n|$)", text, re.I)
-    if not teams: return None
-    home, away = teams.group(1).strip(), teams.group(2).strip()
+    if not teams:
+        return None
+    home = teams.group(1).strip()
+    away = teams.group(2).strip()
 
-    ah = re.search(r"Handicap\s+([\d.]+)", text, re.I)
-    if ah and re.search(r"[🔻▼]", text):
-        line = float(ah.group(1))
-        side = "away" if re.search(r"away.*?[🔻▼]", text, re.I|re.S) else "home"
-        tip_line = -line if side == "away" else line
-        return {"sport":sport,"home":home,"away":away,"bet_type":"ah","selection":side,"line":tip_line,"odds":extract_odds(text, side)}
+    # Asian Handicap (obsługuje -13.5 i zwykłe)
+    ah_match = re.search(r"(?:Asian\s+)?Handicap\s+([+-]?[\d.]+)", text, re.I)
+    if ah_match and re.search(r"[🔻▼]", text):
+        raw_line = float(ah_match.group(1))
+        line = abs(raw_line)
 
-    ou = re.search(r"(over|under)\s*([\d.,]+).*?[🔻▼]", text, re.I)
-    if ou:
-        sel = ou.group(1).lower()
-        line = float(ou.group(2).replace(",", "."))
-        return {"sport":sport,"home":home,"away":away,"bet_type":"ou","selection":sel,"line":line,"odds":extract_odds(text, sel)}
+        # Która strona spadła
+        if re.search(r"home\s*\([+-]?[\d.]+\)\s*:.*?[🔻▼]", text, re.I | re.S):
+            return {
+                "sport": sport, "home": home, "away": away,
+                "bet_type": "ah", "selection": "home", "line": line,
+                "odds": extract_odds(text, "home")
+            }
+        if re.search(r"away\s*\([+-]?[\d.]+\)\s*:.*?[🔻▼]", text, re.I | re.S):
+            return {
+                "sport": sport, "home": home, "away": away,
+                "bet_type": "ah", "selection": "away", "line": -line,
+                "odds": extract_odds(text, "away")
+            }
+
+    # Over / Under
+    ou_match = re.search(r"(over|under)\s*([\d.,]+).*?[🔻▼]", text, re.I)
+    if ou_match:
+        sel = ou_match.group(1).lower()
+        line = float(ou_match.group(2).replace(",", "."))
+        return {
+            "sport": sport, "home": home, "away": away,
+            "bet_type": "ou", "selection": sel, "line": line,
+            "odds": extract_odds(text, sel)
+        }
+
     return None
 
-def extract_odds(text, keyword):
+def extract_odds(text: str, keyword: str) -> float:
     m = re.search(rf"{keyword}.*?(\d+[,.]\d+)\s*→", text, re.I)
-    return float(m.group(1).replace(",", ".")) if m else 1.85
+    if m:
+        return float(m.group(1).replace(",", "."))
+    return 1.85
 
-def normalize(n):
-    return re.sub(r"[^a-z0-9]", "", n.lower())
+def normalize(name: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", name.lower())
 
-def teams_match(th, ta, ah, aa):
+def teams_match(th, ta, ah, aa) -> bool:
     th, ta, ah, aa = normalize(th), normalize(ta), normalize(ah), normalize(aa)
-    return (th[:5] in ah or ah[:5] in th) and (ta[:5] in aa or aa[:5] in ta)
+    return (th[:6] in ah or ah[:6] in th) and (ta[:6] in aa or aa[:6] in ta)
 
-def settle(btype, sel, line, hs, aws):
-    if btype == "ah":
-        adj = (hs if sel == "home" else aws) + line
-        opp = aws if sel == "home" else hs
-        if adj > opp: return "WIN"
-        if adj < opp: return "LOSS"
+def settle(bet_type, selection, line, home_score, away_score):
+    if bet_type == "ah":
+        adjusted = (home_score if selection == "home" else away_score) + line
+        opponent = away_score if selection == "home" else home_score
+        if adjusted > opponent:
+            return "WIN"
+        if adjusted < opponent:
+            return "LOSS"
         return "PUSH"
-    total = hs + aws
-    if sel == "over":
-        return "WIN" if total > line else "LOSS" if total < line else "PUSH"
-    return "WIN" if total < line else "LOSS" if total > line else "PUSH"
+    total = home_score + away_score
+    if selection == "over":
+        if total > line: return "WIN"
+        if total < line: return "LOSS"
+        return "PUSH"
+    else:
+        if total < line: return "WIN"
+        if total > line: return "LOSS"
+        return "PUSH"
 
-def calc_profit(res, odds):
-    return round(STAKE * (odds - 1), 2) if res == "WIN" else -STAKE if res == "LOSS" else 0
+def calc_profit(result, odds):
+    if result == "WIN":
+        return round(STAKE * (odds - 1), 2)
+    if result == "LOSS":
+        return -STAKE
+    return 0.0
 
 def get_stats():
-    t, w, p = conn.execute("SELECT COUNT(*), SUM(profit>0), COALESCE(SUM(profit),0) FROM tips WHERE settled=1").fetchone()
-    if not t: return ""
-    return f"\n\n📊 {t} tipów | W:{int(w or 0)} | Zysk:{p:+.2f}£ | Yield:{(p/(t*STAKE))*100:+.1f}%"
+    row = conn.execute(
+        "SELECT COUNT(*), SUM(CASE WHEN profit > 0 THEN 1 ELSE 0 END), COALESCE(SUM(profit), 0) FROM tips WHERE settled = 1"
+    ).fetchone()
+    total, wins, profit = row
+    if not total:
+        return ""
+    yld = (profit / (total * STAKE)) * 100
+    return f"\n\n📊 Tipy: {total} | Wygrane: {int(wins or 0)}\nZysk: {profit:+.2f} £ | Yield: {yld:+.1f}%"
 
-async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    msg = update.channel_post
-    if not msg or not msg.text: return
-    tip = parse_tip(msg.text)
-    if not tip: return
-    desc = f"{tip['selection'].upper()} {tip['line']:+.1f}" if tip["bet_type"]=="ah" else f"{tip['selection'].upper()} {tip['line']}"
+async def handle_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    message = update.channel_post
+    if not message or not message.text:
+        return
+
+    tip = parse_tip(message.text)
+    if not tip:
+        return
+
+    if tip["bet_type"] == "ah":
+        desc = f"{tip['selection'].upper()} {tip['line']:+.1f}"
+    else:
+        desc = f"{tip['selection'].upper()} {tip['line']}"
+
     reply = f"✅ Tip zapisany ({tip['sport']})\n{desc} @ {tip['odds']}\n{tip['home']} vs {tip['away']}"
+
     try:
-        await context.bot.send_message(chat_id=msg.chat_id, text=reply, reply_to_message_id=msg.message_id)
-        conn.execute("INSERT INTO tips (msg_id,chat_id,sport,home,away,bet_type,selection,line,odds,created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
-                     (msg.message_id, msg.chat_id, tip["sport"], tip["home"], tip["away"], tip["bet_type"], tip["selection"], tip["line"], tip["odds"], datetime.utcnow().isoformat()))
+        await context.bot.send_message(
+            chat_id=message.chat_id,
+            text=reply,
+            reply_to_message_id=message.message_id
+        )
+        conn.execute(
+            """INSERT INTO tips (msg_id, chat_id, sport, home, away, bet_type, selection, line, odds, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (message.message_id, message.chat_id, tip["sport"], tip["home"], tip["away"],
+             tip["bet_type"], tip["selection"], tip["line"], tip["odds"], datetime.utcnow().isoformat())
+        )
         conn.commit()
-    except Exception as e: logger.error(e)
+        logger.info(f"Zapisano: {desc}")
+    except Exception as e:
+        logger.error(f"Błąd zapisu tipa: {e}")
 
 async def check_results(context: ContextTypes.DEFAULT_TYPE):
-    if not API_KEY: return
-    rows = conn.execute("SELECT id,msg_id,chat_id,sport,home,away,bet_type,selection,line,odds FROM tips WHERE settled=0").fetchall()
-    for r in rows:
-        tid, mid, cid, sport, home, away, btype, sel, line, odds = r
-        base = {"football":"https://v3.football.api-sports.io/fixtures","tennis":"https://v1.tennis.api-sports.io/games"}.get(sport,"https://v1.basketball.api-sports.io/games")
-        for d in range(6):
-            date = (datetime.utcnow()-timedelta(days=d)).strftime("%Y-%m-%d")
+    if not API_KEY:
+        return
+
+    rows = conn.execute(
+        "SELECT id, msg_id, chat_id, sport, home, away, bet_type, selection, line, odds FROM tips WHERE settled = 0"
+    ).fetchall()
+
+    for row in rows:
+        tip_id, msg_id, chat_id, sport, home, away, bet_type, selection, line, odds = row
+
+        if sport == "football":
+            base = "https://v3.football.api-sports.io/fixtures"
+        elif sport == "tennis":
+            base = "https://v1.tennis.api-sports.io/games"
+        else:
+            base = "https://v1.basketball.api-sports.io/games"
+
+        found = False
+        for days in range(7):
+            date = (datetime.utcnow() - timedelta(days=days)).strftime("%Y-%m-%d")
             try:
-                data = requests.get(base, headers={"x-apisports-key":API_KEY}, params={"date":date}, timeout=15).json()
-                if not data.get("response"): continue
-                for g in data["response"]:
-                    st = (g.get("status") or g.get("fixture",{}).get("status") or {}).get("short")
-                    if st not in ("FT","AOT","AET"): continue
+                resp = requests.get(
+                    base,
+                    headers={"x-apisports-key": API_KEY},
+                    params={"date": date},
+                    timeout=20
+                )
+                data = resp.json()
+                if not data.get("response"):
+                    continue
+
+                for game in data["response"]:
+                    status = (game.get("status") or game.get("fixture", {}).get("status") or {}).get("short")
+                    if status not in ("FT", "AOT", "AET"):
+                        continue
+
                     if sport == "football":
-                        ah, aa = g["teams"]["home"]["name"], g["teams"]["away"]["name"]
-                        hs, aws = g["goals"]["home"], g["goals"]["away"]
+                        api_home = game["teams"]["home"]["name"]
+                        api_away = game["teams"]["away"]["name"]
+                        hs = game["goals"]["home"]
+                        aws = game["goals"]["away"]
                     else:
-                        ah, aa = g["teams"]["home"]["name"], g["teams"]["away"]["name"]
-                        hs = g.get("scores",{}).get("home",{}).get("total")
-                        aws = g.get("scores",{}).get("away",{}).get("total")
-                    if hs is None or aws is None: continue
-                    if teams_match(home, away, ah, aa):
-                        res = settle(btype, sel, line, int(hs), int(aws))
-                        profit = calc_profit(res, odds)
-                        emoji = "✅" if res=="WIN" else "❌" if res=="LOSS" else "🟡"
-                        txt = f"{emoji} {res}\nScore: {hs}-{aws}\n{sel.upper()} {line} @ {odds}\nZysk: {profit:+.2f} £{get_stats()}"
-                        await context.bot.send_message(chat_id=cid, text=txt, reply_to_message_id=mid)
-                        conn.execute("UPDATE tips SET settled=1, profit=? WHERE id=?", (profit, tid))
+                        api_home = game["teams"]["home"]["name"]
+                        api_away = game["teams"]["away"]["name"]
+                        hs = game.get("scores", {}).get("home", {}).get("total")
+                        aws = game.get("scores", {}).get("away", {}).get("total")
+
+                    if hs is None or aws is None:
+                        continue
+
+                    if teams_match(home, away, api_home, api_away):
+                        result = settle(bet_type, selection, line, int(hs), int(aws))
+                        profit = calc_profit(result, odds)
+                        emoji = "✅" if result == "WIN" else "❌" if result == "LOSS" else "🟡"
+                        text = f"{emoji} {result}\nScore: {hs}-{aws}\n{selection.upper()} {line} @ {odds}\nZysk: {profit:+.2f} £{get_stats()}"
+
+                        await context.bot.send_message(
+                            chat_id=chat_id,
+                            text=text,
+                            reply_to_message_id=msg_id
+                        )
+                        conn.execute(
+                            "UPDATE tips SET settled = 1, profit = ? WHERE id = ?",
+                            (profit, tip_id)
+                        )
                         conn.commit()
+                        logger.info(f"Rozliczono tip {tip_id}: {result}")
+                        found = True
                         break
-            except Exception as e: logger.error(e)
+                if found:
+                    break
+            except Exception as e:
+                logger.error(f"Błąd przy sprawdzaniu: {e}")
 
 def main():
-    if not BOT_TOKEN: raise ValueError("Brak BOT_TOKEN")
-    app = Application.builder().token(BOT_TOKEN).build()
-    app.add_handler(MessageHandler(filters.UpdateType.CHANNEL_POST, handle))
-    sch = AsyncIOScheduler()
-    sch.add_job(check_results, "interval", minutes=10, args=[app])
-    sch.start()
-    logger.info("Bot z rozliczaniem startuje")
-    app.run_polling()
+    if not BOT_TOKEN:
+        raise ValueError("Brak BOT_TOKEN")
+
+    application = Application.builder().token(BOT_TOKEN).build()
+    application.add_handler(MessageHandler(filters.UpdateType.CHANNEL_POST, handle_channel_post))
+
+    scheduler = AsyncIOScheduler()
+    scheduler.add_job(check_results, "interval", minutes=10, args=[application])
+    scheduler.start()
+
+    logger.info("Bot uruchomiony")
+    application.run_polling()
 
 if __name__ == "__main__":
     main()
