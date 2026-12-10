@@ -30,6 +30,11 @@ _fetch_info = {}   # (sport, data) -> ile meczów zwróciło API (do diagnostyki
 # Ochrona limitu darmowego API-Sports (ok. 100 zapytań dziennie; zmienisz w Railway, jeśli masz inny plan)
 API_DAILY_LIMIT = int(os.getenv("API_DAILY_LIMIT", "90"))   # tyle zapytań dziennie bot wykona maksymalnie
 API_PROBE_BUDGET = int(os.getenv("API_PROBE_BUDGET", "50")) # z tego tyle może pójść na pierwsze, szybkie sprawdzenie
+# Darmowy plan API-Sports pozwala pytać tylko o dni od wczoraj do jutra (±1 dzień od dziś) i ma limit 10 zapytań/min.
+# Jeśli masz płatny plan, ustaw API_DATE_WINDOW_DAYS na większą liczbę albo 0 (bez ograniczenia).
+API_DATE_WINDOW_DAYS = int(os.getenv("API_DATE_WINDOW_DAYS", "1"))
+API_MIN_GAP_SECONDS = float(os.getenv("API_MIN_GAP_SECONDS", "6.5"))   # odstęp między zapytaniami (limit 10/min)
+_last_call = {"t": 0.0}
 
 
 def parse_chat(v):
@@ -283,7 +288,8 @@ def fetch_apisports(sport, date):
                             "main": (int(hs), int(aws)), "sets": None, "void": False, "h1": h1, "h2": h2})
         except (KeyError, TypeError):
             continue
-    _fetch_info[(sport, date)] = {"total": len(data.get("response", [])), "finished": len(out), "seen": seen[:600]}
+    _fetch_info[(sport, date)] = {"total": len(data.get("response", [])), "finished": len(out), "seen": seen[:600],
+                                  "error": str(data["errors"])[:160] if data.get("errors") else ""}
     return out
 
 
@@ -355,18 +361,28 @@ async def get_games(sport, date, probe=False):
         return hit[1]
     if sport != "tennis":                       # ESPN (tenis) nie ma limitu, API-Sports ma
         today = datetime.now(timezone.utc).date()
+        if API_DATE_WINDOW_DAYS > 0 and abs((datetime.fromisoformat(date).date() - today).days) > API_DATE_WINDOW_DAYS:
+            # dzień poza oknem darmowego planu - nie tracimy na niego zapytania
+            _fetch_info[key] = {"total": 0, "finished": 0, "seen": [],
+                                "error": f"dzień poza oknem planu (±{API_DATE_WINDOW_DAYS} d od dziś), nie pytałem API"}
+            return []
         if _calls["day"] != today:
             _calls["day"], _calls["n"] = today, 0
         if _calls["n"] >= (API_PROBE_BUDGET if probe else API_DAILY_LIMIT):
             log.warning("Limit zapytań API-Sports na dziś (%s) - pomijam", _calls["n"])
             return None
         _calls["n"] += 1
+        wait = API_MIN_GAP_SECONDS - (time.time() - _last_call["t"])   # limit 10 zapytań na minutę
+        if wait > 0:
+            await asyncio.sleep(wait)
+        _last_call["t"] = time.time()
     try:
         games = await asyncio.to_thread(fetch_games, sport, date)
     except Exception:
         log.exception("Błąd API")
         return []
-    _games_cache[key] = (time.time(), games)
+    if not (_fetch_info.get(key) or {}).get("error"):   # odpowiedzi z błędem nie zapamiętujemy
+        _games_cache[key] = (time.time(), games)
     return games
 
 
@@ -574,7 +590,8 @@ def describe_search(sport, home, away, dates):
         if not info:
             parts.append(f"{d.isoformat()}: brak danych")
             continue
-        parts.append(f"{d.isoformat()}: {info['total']} meczów, {info['finished']} zakończonych")
+        parts.append(f"{d.isoformat()}: {info['total']} meczów, {info['finished']} zakończonych"
+                     + (f" [BŁĄD API: {info['error']}]" if info.get("error") else ""))
         for h, a, st in info["seen"]:
             s = max(min(sim(home, h), sim(away, a)), min(sim(home, a), sim(away, h)))
             if s > best[0]:
@@ -709,6 +726,9 @@ def main():
         raise ValueError("Brak TARGET_CHAT_ID w zmiennych Railway (np. @nazwa_kanalu)")
     log.info("Baza: %s | typy czytam z kanału docelowego %s i źródła: %s", DB_PATH, TARGET, SOURCE or "brak")
     log.info("Klucz API-Sports: %s", "ustawiony" if API_KEY else "BRAK - piłka i koszykówka nie będą rozliczane")
+    # po każdym starcie sprawdzamy od nowa wszystkie typy czekające na wynik (np. po poprawce w kodzie)
+    db.execute("UPDATE tips3 SET probed = 0, next_check = NULL WHERE settled = 0")
+    db.commit()
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(MessageHandler(filters.UpdateType.CHANNEL_POST, on_channel_post))
     app.job_queue.run_repeating(check_results, interval=300, first=30)
