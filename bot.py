@@ -307,6 +307,8 @@ def fetch_games(sport, date):
 GREEN_EXTRA = set("✅✔☑")
 RED_EXTRA = set("❌❎✖❤♥🛑⛔🚫")
 ORANGE_EXTRA = set("⚠")
+TIP_MSG = re.compile(r"\s*(HOME|AWAY|OVER|UNDER)\s+([+-]?\d+(?:\.\d+)?)(\s*\(sety\))?\s*@\s*(\d+(?:\.\d+)?)"
+                     r"\s*\n\s*(.+?)\s+vs\s+(.+?)\s*$", re.S)
 RE_WIN = re.compile(r"\b(win|won|wygr\w*)", re.I)
 RE_VOID = re.compile(r"\b(void|push|zwrot\w*|anul\w*)", re.I)
 RE_LOSS = re.compile(r"\b(los[st]|lose|przegr\w*)", re.I)
@@ -347,10 +349,29 @@ async def manual_result(msg, context):
     row = db.execute(
         "SELECT id, target_msg_id, home, away, bet_type, selection, line, odds, unit FROM tips3 "
         "WHERE target_msg_id = ? OR res_msg_id = ?", (rep.message_id, rep.message_id)).fetchone()
-    if not row:
-        log.info("Wynik ręczny: odpowiedź nie dotyczy wiadomości bota z typem")
-        return
-    tip_id, tmsg, home, away, bet_type, sel, line, odds, unit = row
+    if row:
+        tip_id, tmsg, home, away, bet_type, sel, line, odds, unit = row
+    else:
+        # wiadomości nie ma w bazie (np. baza zniknęła po restarcie): odczytujemy typ z tekstu wiadomości bota
+        m = TIP_MSG.match(rep.text or "")
+        if not m:
+            log.info("Wynik ręczny: odpowiedź nie dotyczy wiadomości bota z typem")
+            await context.bot.send_message(
+                chat_id=TARGET, reply_to_message_id=msg.message_id, allow_sending_without_reply=True,
+                text="⚠️ Nie rozpoznaję tej wiadomości. Odpowiedz (Reply) na wiadomość bota z typem, "
+                     "np. „HOME -13.5 @ 2.18”.")
+            return
+        sel, line, unit = m.group(1).lower(), float(m.group(2)), ("sets" if m.group(3) else "main")
+        odds, home, away = float(m.group(4)), m.group(5).strip(), m.group(6).strip()
+        bet_type = "ah" if sel in ("home", "away") else "ou"
+        tmsg = rep.message_id
+        ts = datetime.now(timezone.utc).isoformat()
+        cur = db.execute(
+            "INSERT INTO tips3 (source_msg_id, target_msg_id, sport, home, away, bet_type, selection, line, "
+            "odds, unit, created_at, start_at, settled) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,1)",
+            (None, tmsg, "manual", home, away, bet_type, sel, line, odds, unit, ts, ts))
+        tip_id = cur.lastrowid
+        log.info("Typ nie był w bazie, odtworzono go z wiadomości bota")
     profit = calc_profit(res, odds)
     db.execute("UPDATE tips3 SET settled = 1, result = ?, profit = ? WHERE id = ?", (res, profit, tip_id))
     db.commit()
