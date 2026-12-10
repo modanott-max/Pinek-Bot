@@ -24,7 +24,7 @@ EMOJI = {"WIN": os.getenv("EMOJI_WIN", "🟢"),
          "VOID": os.getenv("EMOJI_VOID", "🟠"),
          "LOSS": os.getenv("EMOJI_LOSS", "🔴")}
 LABELS = {"WIN": "WIN", "VOID": "VOID (zwrot)", "LOSS": "LOSS"}
-_diag = {"check": None, "api_error": None}   # do komendy "status"
+_diag = {"check": None, "api_error": None, "post": None}   # do komendy "status"
 
 # Ochrona limitu darmowego API-Sports (ok. 100 zapytań dziennie; zmienisz w Railway, jeśli masz inny plan)
 API_DAILY_LIMIT = int(os.getenv("API_DAILY_LIMIT", "90"))   # tyle zapytań dziennie bot wykona maksymalnie
@@ -442,23 +442,30 @@ async def on_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = msg.text or msg.caption
     log.info("Post z kanału: id=%s username=%s", msg.chat_id, msg.chat.username)
 
+    when = datetime.now(timezone.utc).strftime("%H:%M UTC")
     if chat_matches(msg.chat, TARGET):          # na kanale docelowym: "status" albo ręczny wynik
         try:
             if (text or "").strip().lower() in ("status", "/status"):
                 await send_status(context)
             else:
+                _diag["post"] = f"{when}, kanał docelowy (typy trzeba wklejać na kanał ŹRÓDŁOWY)"
                 await manual_result(msg, context)
         except Exception:
             log.exception("Błąd przy ręcznym rozliczeniu")
         return
     if SOURCE is not None and not chat_matches(msg.chat, SOURCE):
+        _diag["post"] = f"{when}, kanał {msg.chat.username or msg.chat_id}, pominięty (inny niż SOURCE_CHAT_ID)"
         return
 
     urls = [unquote_plus(e.url) for e in (msg.entities or msg.caption_entities or []) if getattr(e, "url", None)]
     tip = parse_tip(text, " ".join(urls))
+    chan = msg.chat.username or msg.chat_id
     if not tip:
         log.info("Nie rozpoznano typu w tym poście")
+        sample = (text or "(brak tekstu - to zdjęcie albo plik?)")[:70].replace("\n", " / ")
+        _diag["post"] = f"{when}, kanał {chan}, NIE rozpoznano typu. Początek posta: {sample}"
         return
+    _diag["post"] = f"{when}, kanał {chan}, typ rozpoznany"
 
     now = datetime.now(timezone.utc)
     start_at = tip["start_at"] or (now + tip["start_in"])
@@ -497,7 +504,8 @@ async def send_status(context):
              f"Baza: {DB_PATH} | rozliczone: {done_n} | czekają: {open_n}",
              f"Zapytania API-Sports dziś: {_calls['n']}/{API_DAILY_LIMIT}",
              f"Ostatnie sprawdzanie: {_diag['check'] or 'jeszcze nie było'}",
-             f"Ostatni błąd API: {_diag['api_error'] or 'brak'}"]
+             f"Ostatni błąd API: {_diag['api_error'] or 'brak'}",
+             f"Ostatni post: {_diag['post'] or 'bot nie dostał jeszcze żadnego posta od startu'}"]
     for home, away, sport, probed, tries in db.execute(
             "SELECT home, away, sport, probed, tries FROM tips3 WHERE settled = 0 ORDER BY id DESC LIMIT 8"):
         lines.append(f"• {home} vs {away} ({sport}), sprawdzone od razu: {'tak' if probed else 'nie'}, prób: {tries}")
