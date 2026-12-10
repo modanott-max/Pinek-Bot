@@ -1,4 +1,4 @@
-import os, re, logging, sqlite3, asyncio, difflib, unicodedata
+import os, re, logging, sqlite3, asyncio, difflib, unicodedata, time
 from datetime import datetime, timedelta, timezone
 from urllib.parse import unquote_plus
 
@@ -21,6 +21,10 @@ EMOJI = {"WIN": os.getenv("EMOJI_WIN", "🟢"),
          "VOID": os.getenv("EMOJI_VOID", "🟠"),
          "LOSS": os.getenv("EMOJI_LOSS", "🔴")}
 LABELS = {"WIN": "WIN", "VOID": "VOID (zwrot)", "LOSS": "LOSS"}
+
+# Ochrona limitu darmowego API-Sports (ok. 100 zapytań dziennie; zmienisz w Railway, jeśli masz inny plan)
+API_DAILY_LIMIT = int(os.getenv("API_DAILY_LIMIT", "90"))   # tyle zapytań dziennie bot wykona maksymalnie
+API_PROBE_BUDGET = int(os.getenv("API_PROBE_BUDGET", "50")) # z tego tyle może pójść na pierwsze, szybkie sprawdzenie
 
 
 def parse_chat(v):
@@ -59,7 +63,7 @@ db.execute("""CREATE TABLE IF NOT EXISTS tips3 (
     created_at TEXT, start_at TEXT,
     tries INTEGER DEFAULT 0, next_check TEXT,
     settled INTEGER DEFAULT 0, result TEXT, profit REAL DEFAULT 0)""")
-for col in ("hint TEXT", "res_msg_id INTEGER"):  # dla baz utworzonych wcześniej dokładamy kolumny
+for col in ("hint TEXT", "res_msg_id INTEGER", "probed INTEGER DEFAULT 0"):  # dla baz utworzonych wcześniej dokładamy kolumny
     try:
         db.execute(f"ALTER TABLE tips3 ADD COLUMN {col}")
     except sqlite3.OperationalError:
@@ -304,6 +308,34 @@ def fetch_games(sport, date):
     return fetch_tennis(date) if sport == "tennis" else fetch_apisports(sport, date)
 
 
+_calls = {"day": None, "n": 0}     # licznik zapytań do API-Sports w danej dobie (UTC)
+_games_cache = {}                  # (sport, data) -> (czas, lista meczów), żeby nie pytać API w kółko
+CACHE_SECONDS = 480
+
+
+async def get_games(sport, date, probe=False):
+    """Mecze z danego dnia. Zwraca None, gdy skończył się dzienny limit zapytań."""
+    key = (sport, date)
+    hit = _games_cache.get(key)
+    if hit and time.time() - hit[0] < CACHE_SECONDS:
+        return hit[1]
+    if sport != "tennis":                       # ESPN (tenis) nie ma limitu, API-Sports ma
+        today = datetime.now(timezone.utc).date()
+        if _calls["day"] != today:
+            _calls["day"], _calls["n"] = today, 0
+        if _calls["n"] >= (API_PROBE_BUDGET if probe else API_DAILY_LIMIT):
+            log.warning("Limit zapytań API-Sports na dziś (%s) - pomijam", _calls["n"])
+            return None
+        _calls["n"] += 1
+    try:
+        games = await asyncio.to_thread(fetch_games, sport, date)
+    except Exception:
+        log.exception("Błąd API")
+        return []
+    _games_cache[key] = (time.time(), games)
+    return games
+
+
 # ---------------------------------------------------------------- RĘCZNE ROZLICZANIE
 # Odpowiadasz (Reply) na wiadomość bota z typem i wklejasz kolorowy znak lub słowo:
 #   zielony  -> WIN   (🟢 🟩 💚 ✅ ✔ ...  albo: win, wygrana)
@@ -452,20 +484,23 @@ async def check_results(context: ContextTypes.DEFAULT_TYPE):
     now = datetime.now(timezone.utc)
     rows = db.execute(
         "SELECT id, target_msg_id, sport, home, away, bet_type, selection, line, odds, unit, "
-        "start_at, tries, next_check, hint FROM tips3 WHERE settled = 0").fetchall()
-    cache = {}
+        "start_at, tries, next_check, hint, probed FROM tips3 WHERE settled = 0").fetchall()
 
     for (tip_id, tmsg, sport, home, away, bet_type, sel, line, odds, unit,
-         start_at, tries, next_check, hint) in rows:
+         start_at, tries, next_check, hint, probed) in rows:
         try:
             start = datetime.fromisoformat(start_at)
             age = now - start
-            if age < timedelta(minutes=MIN_WAIT.get(sport, 120)):
-                continue
-            if next_check and now < datetime.fromisoformat(next_check):
-                continue
+            # Pierwsze sprawdzenie ("probe") robimy od razu, bez względu na datę: jeśli mecz z ostatnich
+            # dni jest już zakończony w API, typ zostaje rozliczony natychmiast. Dopiero potem czekamy.
+            probe = not probed
+            if not probe:
+                if age < timedelta(minutes=MIN_WAIT.get(sport, 120)):
+                    continue
+                if next_check and now < datetime.fromisoformat(next_check):
+                    continue
 
-            if age > timedelta(hours=GIVE_UP_HOURS):
+            if not probe and age > timedelta(hours=GIVE_UP_HOURS):
                 db.execute("UPDATE tips3 SET settled = 2 WHERE id = ?", (tip_id,))
                 db.commit()
                 await reply(context, tmsg, f"⚠️ Nie znalazłem wyniku w API: {home} vs {away}\n"
@@ -478,28 +513,35 @@ async def check_results(context: ContextTypes.DEFAULT_TYPE):
             # w które dni szukać: dzień startu, a jeśli w poście była data, to ona i dzień przed/po
             # (API i serwis z typami mogą liczyć dni w różnych strefach czasowych)
             day = timedelta(days=1)
-            dates = [start.date()]
+            if probe:   # szybkie sprawdzenie: dziś, wczoraj i dni z posta
+                dates = [now.date(), now.date() - day]
+            else:
+                dates = [start.date()]
             if hint:
                 hd = datetime.fromisoformat(hint).date()
                 dates += [hd - day, hd, hd + day]
-            elif tries >= 2:
+            elif tries >= 2 and not probe:
                 dates.append(start.date() - day)
             dates = list(dict.fromkeys(dates))
 
-            game, flipped = None, False
+            game, flipped, skipped = None, False, False
             for d in dates:   # po znalezieniu meczu nie pytamy API o kolejne dni
-                key = (sport, d.isoformat())
-                if key not in cache:
-                    try:
-                        cache[key] = await asyncio.to_thread(fetch_games, sport, key[1])
-                    except Exception:
-                        log.exception("Błąd API")
-                        cache[key] = []
-                game, flipped = find_game(sport, home, away, cache[key])
+                games = await get_games(sport, d.isoformat(), probe)
+                if games is None:
+                    skipped = True
+                    break
+                game, flipped = find_game(sport, home, away, games)
                 if game:
                     break
-            log.info("Szukam wyniku: %s vs %s (%s), dni: %s -> %s", home, away, sport,
-                     [x.isoformat() for x in dates], "ZNALEZIONO" if game else "brak")
+            log.info("Szukam wyniku%s: %s vs %s (%s), dni: %s -> %s", " (od razu)" if probe else "",
+                     home, away, sport, [x.isoformat() for x in dates],
+                     "ZNALEZIONO" if game else ("pominięto (limit)" if skipped else "brak"))
+            if probe and not game:
+                db.execute("UPDATE tips3 SET probed = 1 WHERE id = ?", (tip_id,))
+                db.commit()
+                continue
+            if not game and skipped:
+                continue
             if not game:
                 delay = timedelta(minutes=20) if tries < 6 else timedelta(hours=3)
                 db.execute("UPDATE tips3 SET tries = tries + 1, next_check = ? WHERE id = ?",
@@ -541,7 +583,7 @@ def main():
     log.info("Baza: %s | źródło: %s | cel: %s", DB_PATH, SOURCE or "każdy inny kanał", TARGET)
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(MessageHandler(filters.UpdateType.CHANNEL_POST, on_channel_post))
-    app.job_queue.run_repeating(check_results, interval=600, first=60)
+    app.job_queue.run_repeating(check_results, interval=300, first=30)
     log.info("Bot gotowy")
     app.run_polling(allowed_updates=["channel_post"])
 
