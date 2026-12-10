@@ -16,6 +16,12 @@ API_KEY = os.getenv("SPORTS_API_KEY")          # klucz API-Sports (piłka + kosz
 STAKE = float(os.getenv("STAKE", "75"))
 CURRENCY = os.getenv("CURRENCY", "£")
 
+# Znaki, które bot sam dobiera do wyniku (można zmienić w Railway: EMOJI_WIN, EMOJI_VOID, EMOJI_LOSS)
+EMOJI = {"WIN": os.getenv("EMOJI_WIN", "🟢"),
+         "VOID": os.getenv("EMOJI_VOID", "🟠"),
+         "LOSS": os.getenv("EMOJI_LOSS", "🔴")}
+LABELS = {"WIN": "WIN", "VOID": "VOID (zwrot)", "LOSS": "LOSS"}
+
 
 def parse_chat(v):
     """Przyjmuje ID (-100123...) albo @nazwa_kanalu."""
@@ -375,7 +381,7 @@ async def manual_result(msg, context):
     profit = calc_profit(res, odds)
     db.execute("UPDATE tips3 SET settled = 1, result = ?, profit = ? WHERE id = ?", (res, profit, tip_id))
     db.commit()
-    emoji, label = {"WIN": ("✅", "WIN"), "LOSS": ("❌", "LOSS"), "VOID": ("⚪", "VOID (zwrot)")}[res]
+    emoji, label = EMOJI[res], LABELS[res]
     sent = await reply(context, tmsg,
                        f"{emoji} {label} (ręcznie)\n{home} vs {away}\n"
                        f"{describe(bet_type, sel, line, unit)} @ {odds}\n"
@@ -504,7 +510,8 @@ async def check_results(context: ContextTypes.DEFAULT_TYPE):
             if game["void"]:
                 db.execute("UPDATE tips3 SET settled = 1, result = 'VOID', profit = 0 WHERE id = ?", (tip_id,))
                 db.commit()
-                await reply(context, tmsg, f"⚪ ZWROT (krecz/walkower/odwołany)\n{home} vs {away}{get_stats()}", tip_id)
+                await reply(context, tmsg, f"{EMOJI['VOID']} VOID (krecz/walkower/odwołany)\n"
+                                           f"{home} vs {away}{get_stats()}", tip_id)
                 continue
 
             hs, aws = game["sets"] if (unit == "sets" and game["sets"]) else game["main"]
@@ -512,13 +519,14 @@ async def check_results(context: ContextTypes.DEFAULT_TYPE):
                 hs, aws = aws, hs
 
             result = settle(bet_type, sel, line, hs, aws)
+            if result == "PUSH":      # remis na linii = zwrot stawki
+                result = "VOID"
             profit = calc_profit(result, odds)
             db.execute("UPDATE tips3 SET settled = 1, result = ?, profit = ? WHERE id = ?",
                        (result, profit, tip_id))
             db.commit()
-            emoji = {"WIN": "✅", "LOSS": "❌"}.get(result, "🟡")
             await reply(context, tmsg,
-                        f"{emoji} {result}\n{home} {hs}-{aws} {away}\n"
+                        f"{EMOJI[result]} {LABELS[result]}\n{home} {hs}-{aws} {away}\n"
                         f"{describe(bet_type, sel, line, unit)} @ {odds}\n"
                         f"{profit:+.2f} {CURRENCY}{get_stats()}", tip_id)
         except Exception:
