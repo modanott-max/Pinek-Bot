@@ -24,7 +24,8 @@ EMOJI = {"WIN": os.getenv("EMOJI_WIN", "🟢"),
          "VOID": os.getenv("EMOJI_VOID", "🟠"),
          "LOSS": os.getenv("EMOJI_LOSS", "🔴")}
 LABELS = {"WIN": "WIN", "VOID": "VOID (zwrot)", "LOSS": "LOSS"}
-_diag = {"check": None, "api_error": None, "post": None}   # do komendy "status"
+_diag = {"check": None, "api_error": None, "post": None, "search": None}   # do komendy "status"
+_fetch_info = {}   # (sport, data) -> ile meczów zwróciło API (do diagnostyki w "status")
 
 # Ochrona limitu darmowego API-Sports (ok. 100 zapytań dziennie; zmienisz w Railway, jeśli masz inny plan)
 API_DAILY_LIMIT = int(os.getenv("API_DAILY_LIMIT", "90"))   # tyle zapytań dziennie bot wykona maksymalnie
@@ -91,6 +92,10 @@ def parse_tip(text: str, extra: str = ""):
     """extra = dodatkowy tekst, np. adresy z linków w poście (tam bywa data meczu)."""
     if not text:
         return None
+    # tekst wklejony jako markdown: [nazwa](link) -> zostaje sama nazwa, a adres idzie do "extra" (bywa w nim data)
+    md_link = re.compile(r"\[([^\]]+)\]\((https?://[^)\s]+)\)")
+    extra = f"{extra} " + " ".join(unquote_plus(u) for _, u in md_link.findall(text))
+    text = md_link.sub(r"\1", text).replace("`", "")
     lines = text.strip().splitlines()
     first = lines[0] if lines else ""
 
@@ -113,11 +118,18 @@ def parse_tip(text: str, extra: str = ""):
     if not m:
         return None
 
-    # pomijamy typy na połowy / kwarty / pojedyncze sety
+    # 1. połowa (piłka i koszykówka) oraz 2. połowa (tylko piłka) obsługujemy; kwarty i pojedyncze sety pomijamy
     header = main[:m.start()]
-    if re.search(r"\b(half|quarter|period)\b|\b(1st|2nd|3rd|4th|first|second)\s+(half|quarter|set|period)\b",
-                 header, re.I):
-        log.info("Pomijam typ spoza całego meczu")
+    period = None
+    if re.search(r"\b(1st|first)\s+half\b", header, re.I):
+        period = "h1"
+    elif sport == "football" and re.search(r"\b(2nd|second)\s+half\b", header, re.I):
+        period = "h2"
+    elif re.search(r"\b(half|quarter|period)\b|\b(1st|2nd|3rd|4th|first|second)\s+(half|quarter|set|period)\b",
+                   header, re.I):
+        log.info("Pomijam typ spoza całego meczu i połowy (kwarty, sety, 2. połowa w koszykówce)")
+        return None
+    if period and sport == "tennis":
         return None
 
     sel = m.group(1).lower()
@@ -131,6 +143,8 @@ def parse_tip(text: str, extra: str = ""):
         hdr = re.search(r"^(?!.*teams).*\b(handicap|over|under|total)\b.*$", main, re.I | re.M)
         if hdr and re.search(r"\bsets?\b", hdr.group(0), re.I):
             unit = "sets"
+    if period:
+        unit = period            # "h1" / "h2": rozliczamy po wyniku danej połowy
 
     start_in = timedelta(0)
     s = re.search(r"Starts in\s+(\d+)\s*([a-z]+)", text, re.I)
@@ -228,7 +242,7 @@ def get_stats():
 
 def describe(bet_type, selection, line, unit):
     base = f"{selection.upper()} {line:+.1f}" if bet_type == "ah" else f"{selection.upper()} {line}"
-    return base + (" (sety)" if unit == "sets" else "")
+    return base + {"sets": " (sety)", "h1": " (1. połowa)", "h2": " (2. połowa)"}.get(unit, "")
 
 
 # ---------------------------------------------------------------- WYNIKI Z API
@@ -240,21 +254,36 @@ def fetch_apisports(sport, date):
     if data.get("errors"):
         log.warning("API-Sports errors: %s", data["errors"])
         _diag["api_error"] = str(data["errors"])[:200]
-    out = []
+    out, seen = [], []
     for g in data.get("response", []):
+        try:   # zapamiętujemy wszystkie mecze z dnia (także niezakończone) - tylko do diagnostyki
+            st = (g["fixture"]["status"] if sport == "football" else g["status"]).get("short")
+            seen.append((g["teams"]["home"]["name"], g["teams"]["away"]["name"], st))
+        except (KeyError, TypeError, AttributeError):
+            pass
         try:
+            h1 = h2 = None
             if sport == "football":
                 ok = g["fixture"]["status"]["short"] in ("FT", "AET", "PEN")
                 ft = g["score"]["fulltime"]          # wynik po 90 minutach
                 hs, aws = ft["home"], ft["away"]
+                ht = g["score"].get("halftime") or {}   # wynik do przerwy
+                if None not in (ht.get("home"), ht.get("away"), hs, aws):
+                    h1 = (int(ht["home"]), int(ht["away"]))
+                    h2 = (int(hs) - h1[0], int(aws) - h1[1])
             else:
                 ok = g["status"]["short"] in ("FT", "AOT")
-                hs, aws = g["scores"]["home"]["total"], g["scores"]["away"]["total"]
+                sc = g["scores"]
+                hs, aws = sc["home"]["total"], sc["away"]["total"]
+                qs = [sc[s].get(k) for s in ("home", "away") for k in ("quarter_1", "quarter_2")]
+                if None not in qs:
+                    h1 = (int(qs[0]) + int(qs[1]), int(qs[2]) + int(qs[3]))
             if ok and hs is not None and aws is not None:
                 out.append({"home": g["teams"]["home"]["name"], "away": g["teams"]["away"]["name"],
-                            "main": (int(hs), int(aws)), "sets": None, "void": False})
+                            "main": (int(hs), int(aws)), "sets": None, "void": False, "h1": h1, "h2": h2})
         except (KeyError, TypeError):
             continue
+    _fetch_info[(sport, date)] = {"total": len(data.get("response", [])), "finished": len(out), "seen": seen[:600]}
     return out
 
 
@@ -350,7 +379,7 @@ async def get_games(sport, date, probe=False):
 GREEN_EXTRA = set("✅✔☑")
 RED_EXTRA = set("❌❎✖❤♥🛑⛔🚫")
 ORANGE_EXTRA = set("⚠")
-TIP_MSG = re.compile(r"\s*(HOME|AWAY|OVER|UNDER)\s+([+-]?\d+(?:\.\d+)?)(\s*\(sety\))?\s*@\s*(\d+(?:\.\d+)?)"
+TIP_MSG = re.compile(r"\s*(HOME|AWAY|OVER|UNDER)\s+([+-]?\d+(?:\.\d+)?)(\s*\((?:sety|1\. połowa|2\. połowa)\))?\s*@\s*(\d+(?:\.\d+)?)"
                      r"\s*\n\s*(.+?)\s+vs\s+(.+?)\s*$", re.S)
 RE_WIN = re.compile(r"\b(win|won|wygr\w*)", re.I)
 RE_VOID = re.compile(r"\b(void|push|zwrot\w*|anul\w*)", re.I)
@@ -408,7 +437,9 @@ async def manual_result(msg, context):
             sel, line, unit, odds = t["selection"], t["line"], t["unit"], t["odds"]
             home, away, bet_type = t["home"], t["away"], t["bet_type"]
         else:
-            sel, line, unit = m.group(1).lower(), float(m.group(2)), ("sets" if m.group(3) else "main")
+            unit = "sets" if "sety" in (m.group(3) or "") else "h1" if "1." in (m.group(3) or "") \
+                else "h2" if "2." in (m.group(3) or "") else "main"
+            sel, line = m.group(1).lower(), float(m.group(2))
             odds, home, away = float(m.group(4)), m.group(5).strip(), m.group(6).strip()
             bet_type = "ah" if sel in ("home", "away") else "ou"
         tmsg = rep.message_id
@@ -478,8 +509,8 @@ async def on_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE):
     since = (datetime.now(timezone.utc) - timedelta(hours=12)).isoformat()
     dup = db.execute(
         "SELECT 1 FROM tips3 WHERE settled = 0 AND home = ? AND away = ? AND bet_type = ? AND selection = ? "
-        "AND line = ? AND created_at > ?",
-        (tip["home"], tip["away"], tip["bet_type"], tip["selection"], tip["line"], since)).fetchone()
+        "AND line = ? AND unit = ? AND created_at > ?",
+        (tip["home"], tip["away"], tip["bet_type"], tip["selection"], tip["line"], tip["unit"], since)).fetchone()
     if dup:
         _diag["post"] = f"{when}, kanał {chan}, typ rozpoznany, ale ten sam typ już czeka na wynik (pominięto duplikat)"
         return
@@ -527,11 +558,34 @@ async def send_status(context):
              f"Zapytania API-Sports dziś: {_calls['n']}/{API_DAILY_LIMIT}",
              f"Ostatnie sprawdzanie: {_diag['check'] or 'jeszcze nie było'}",
              f"Ostatni błąd API: {_diag['api_error'] or 'brak'}",
-             f"Ostatni post: {_diag['post'] or 'bot nie dostał jeszcze żadnego posta od startu'}"]
+             f"Ostatni post: {_diag['post'] or 'bot nie dostał jeszcze żadnego posta od startu'}",
+             f"Ostatnie szukanie wyniku: {_diag['search'] or 'jeszcze nie było'}"]
     for home, away, sport, probed, tries in db.execute(
             "SELECT home, away, sport, probed, tries FROM tips3 WHERE settled = 0 ORDER BY id DESC LIMIT 8"):
         lines.append(f"• {home} vs {away} ({sport}), sprawdzone od razu: {'tak' if probed else 'nie'}, prób: {tries}")
     await context.bot.send_message(chat_id=TARGET, text="\n".join(lines))
+
+
+def describe_search(sport, home, away, dates):
+    """Krótki opis, co zwróciło API i który mecz był najbardziej podobny (do raportu 'status')."""
+    parts, best = [], (0.0, None)
+    for d in dates:
+        info = _fetch_info.get((sport, d.isoformat()))
+        if not info:
+            parts.append(f"{d.isoformat()}: brak danych")
+            continue
+        parts.append(f"{d.isoformat()}: {info['total']} meczów, {info['finished']} zakończonych")
+        for h, a, st in info["seen"]:
+            s = max(min(sim(home, h), sim(away, a)), min(sim(home, a), sim(away, h)))
+            if s > best[0]:
+                best = (s, (h, a, st, d.isoformat()))
+    txt = "; ".join(parts)
+    if best[1]:
+        h, a, st, dd = best[1]
+        txt += f". Najbardziej podobny: {h} vs {a} ({dd}, status {st}, zgodność {best[0]:.2f})"
+    else:
+        txt += ". Brak podobnych meczów w API"
+    return txt
 
 
 async def check_results(context: ContextTypes.DEFAULT_TYPE):
@@ -592,6 +646,9 @@ async def check_results(context: ContextTypes.DEFAULT_TYPE):
             log.info("Szukam wyniku%s: %s vs %s (%s), dni: %s -> %s", " (od razu)" if probe else "",
                      home, away, sport, [x.isoformat() for x in dates],
                      "ZNALEZIONO" if game else ("pominięto (limit)" if skipped else "brak"))
+            if not game and not skipped:
+                _diag["search"] = f"{home} vs {away} -> " + describe_search(sport, home, away, dates)
+                log.info("Diagnostyka: %s", _diag["search"])
             if probe and not game:
                 db.execute("UPDATE tips3 SET probed = 1 WHERE id = ?", (tip_id,))
                 db.commit()
@@ -612,7 +669,21 @@ async def check_results(context: ContextTypes.DEFAULT_TYPE):
                                            f"{home} vs {away}{get_stats()}", tip_id)
                 continue
 
-            hs, aws = game["sets"] if (unit == "sets" and game["sets"]) else game["main"]
+            if unit in ("h1", "h2"):
+                score = game.get(unit)
+                if not score:   # API nie podaje wyniku do przerwy dla tego meczu - spróbujemy później
+                    log.warning("Brak wyniku połowy w API dla %s vs %s", home, away)
+                    _diag["search"] = f"{home} vs {away} -> mecz znaleziony, ale API nie podaje wyniku połówek"
+                    delay = timedelta(minutes=20) if tries < 6 else timedelta(hours=3)
+                    db.execute("UPDATE tips3 SET tries = tries + 1, probed = 1, next_check = ? WHERE id = ?",
+                               ((now + delay).isoformat(), tip_id))
+                    db.commit()
+                    continue
+            elif unit == "sets" and game["sets"]:
+                score = game["sets"]
+            else:
+                score = game["main"]
+            hs, aws = score
             if flipped:
                 hs, aws = aws, hs
 
