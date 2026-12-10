@@ -1,5 +1,6 @@
 import os, re, logging, sqlite3, asyncio, difflib, unicodedata
 from datetime import datetime, timedelta, timezone
+from urllib.parse import unquote_plus
 
 import requests
 from telegram import Update
@@ -52,6 +53,11 @@ db.execute("""CREATE TABLE IF NOT EXISTS tips3 (
     created_at TEXT, start_at TEXT,
     tries INTEGER DEFAULT 0, next_check TEXT,
     settled INTEGER DEFAULT 0, result TEXT, profit REAL DEFAULT 0)""")
+for col in ("hint TEXT", "res_msg_id INTEGER"):  # dla baz utworzonych wcześniej dokładamy kolumny
+    try:
+        db.execute(f"ALTER TABLE tips3 ADD COLUMN {col}")
+    except sqlite3.OperationalError:
+        pass
 db.commit()
 
 # ---------------------------------------------------------------- PARSER
@@ -67,7 +73,8 @@ def num(s: str) -> float:
     return float(s.replace(",", "."))
 
 
-def parse_tip(text: str):
+def parse_tip(text: str, extra: str = ""):
+    """extra = dodatkowy tekst, np. adresy z linków w poście (tam bywa data meczu)."""
     if not text:
         return None
     lines = text.strip().splitlines()
@@ -117,8 +124,22 @@ def parse_tip(text: str):
         n, u = int(s.group(1)), s.group(2).lower()
         start_in = timedelta(hours=n) if u.startswith("h") else timedelta(minutes=n)
 
+    # opcjonalna ręczna data meczu (do testów starych typów), np. linia: Date: 2026-12-09 23:00 (czas UTC)
+    start_at = None
+    d = re.search(r"Date:\s*(\d{4}-\d{2}-\d{2})(?:[ T]+(\d{1,2}:\d{2}))?", text, re.I)
+    if d:
+        hhmm = (d.group(2) or "12:00").zfill(5)
+        start_at = datetime.fromisoformat(f"{d.group(1)}T{hhmm}").replace(tzinfo=timezone.utc)
+
+    # data meczu gdziekolwiek w poście lub w jego linkach (np. link Google: "2026-12-10 Liga ...")
+    hint = None
+    h = re.search(r"\b(20\d{2}-\d{2}-\d{2})\b", f"{text}\n{extra}")
+    if h:
+        hint = h.group(1)
+
     return {"sport": sport, "home": home, "away": away, "bet_type": bet_type,
-            "selection": sel, "line": line, "odds": odds, "unit": unit, "start_in": start_in}
+            "selection": sel, "line": line, "odds": odds, "unit": unit,
+            "start_in": start_in, "start_at": start_at, "hint": hint}
 
 
 # ---------------------------------------------------------------- DOPASOWANIE NAZW
@@ -277,6 +298,70 @@ def fetch_games(sport, date):
     return fetch_tennis(date) if sport == "tennis" else fetch_apisports(sport, date)
 
 
+# ---------------------------------------------------------------- RĘCZNE ROZLICZANIE
+# Odpowiadasz (Reply) na wiadomość bota z typem i wklejasz kolorowy znak lub słowo:
+#   zielony  -> WIN   (🟢 🟩 💚 ✅ ✔ ...  albo: win, wygrana)
+#   pomarańczowy/żółty -> VOID (🟠 🟧 🧡 🟡 🔶 ...  albo: void, zwrot)
+#   czerwony -> LOSS  (🔴 🟥 ❤ ❌ 🔻 ...  albo: lost, przegrana)
+# Dowolny kształt, liczy się kolor: bot sprawdza nazwę znaku Unicode (GREEN / ORANGE / YELLOW / RED).
+GREEN_EXTRA = set("✅✔☑")
+RED_EXTRA = set("❌❎✖❤♥🛑⛔🚫")
+ORANGE_EXTRA = set("⚠")
+RE_WIN = re.compile(r"\b(win|won|wygr\w*)", re.I)
+RE_VOID = re.compile(r"\b(void|push|zwrot\w*|anul\w*)", re.I)
+RE_LOSS = re.compile(r"\b(los[st]|lose|przegr\w*)", re.I)
+
+
+def parse_manual(text):
+    if not text:
+        return None
+    for c in text:
+        if c in GREEN_EXTRA:
+            return "WIN"
+        if c in RED_EXTRA:
+            return "LOSS"
+        if c in ORANGE_EXTRA:
+            return "VOID"
+        words = unicodedata.name(c, "").split()
+        if "GREEN" in words:
+            return "WIN"
+        if "ORANGE" in words or "YELLOW" in words:
+            return "VOID"
+        if "RED" in words:
+            return "LOSS"
+    if RE_WIN.search(text):
+        return "WIN"
+    if RE_VOID.search(text):
+        return "VOID"
+    if RE_LOSS.search(text):
+        return "LOSS"
+    return {"w": "WIN", "v": "VOID", "l": "LOSS"}.get(text.strip().lower())
+
+
+async def manual_result(msg, context):
+    """Ręczny wynik: odpowiedź na wiadomość bota (z typem albo z jego wynikiem, żeby poprawić)."""
+    rep = msg.reply_to_message
+    res = parse_manual(msg.text or msg.caption)
+    if not rep or not res:
+        return
+    row = db.execute(
+        "SELECT id, target_msg_id, home, away, bet_type, selection, line, odds, unit FROM tips3 "
+        "WHERE target_msg_id = ? OR res_msg_id = ?", (rep.message_id, rep.message_id)).fetchone()
+    if not row:
+        log.info("Wynik ręczny: odpowiedź nie dotyczy wiadomości bota z typem")
+        return
+    tip_id, tmsg, home, away, bet_type, sel, line, odds, unit = row
+    profit = calc_profit(res, odds)
+    db.execute("UPDATE tips3 SET settled = 1, result = ?, profit = ? WHERE id = ?", (res, profit, tip_id))
+    db.commit()
+    emoji, label = {"WIN": ("✅", "WIN"), "LOSS": ("❌", "LOSS"), "VOID": ("⚪", "VOID (zwrot)")}[res]
+    sent = await reply(context, tmsg,
+                       f"{emoji} {label} (ręcznie)\n{home} vs {away}\n"
+                       f"{describe(bet_type, sel, line, unit)} @ {odds}\n"
+                       f"{profit:+.2f} {CURRENCY}{get_stats()}", tip_id)
+    log.info("Rozliczono ręcznie: %s vs %s -> %s", home, away, res)
+
+
 # ---------------------------------------------------------------- BOT
 def chat_matches(chat, ref):
     if ref is None:
@@ -293,49 +378,58 @@ async def on_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = msg.text or msg.caption
     log.info("Post z kanału: id=%s username=%s", msg.chat_id, msg.chat.username)
 
-    if chat_matches(msg.chat, TARGET):          # nie reagujemy na posty z kanału docelowego
+    if chat_matches(msg.chat, TARGET):          # na kanale docelowym reagujemy tylko na ręczny wynik
+        try:
+            await manual_result(msg, context)
+        except Exception:
+            log.exception("Błąd przy ręcznym rozliczeniu")
         return
     if SOURCE is not None and not chat_matches(msg.chat, SOURCE):
         return
 
-    tip = parse_tip(text)
+    urls = [unquote_plus(e.url) for e in (msg.entities or msg.caption_entities or []) if getattr(e, "url", None)]
+    tip = parse_tip(text, " ".join(urls))
     if not tip:
         log.info("Nie rozpoznano typu w tym poście")
         return
 
     now = datetime.now(timezone.utc)
-    start_at = now + tip["start_in"]
+    start_at = tip["start_at"] or (now + tip["start_in"])
     out = (f"{describe(tip['bet_type'], tip['selection'], tip['line'], tip['unit'])} @ {tip['odds']}\n"
            f"{tip['home']} vs {tip['away']}")
     try:
         sent = await context.bot.send_message(chat_id=TARGET, text=out)
         db.execute(
             """INSERT INTO tips3 (source_msg_id, target_msg_id, sport, home, away, bet_type,
-               selection, line, odds, unit, created_at, start_at, next_check)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               selection, line, odds, unit, created_at, start_at, next_check, hint)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (msg.message_id, sent.message_id, tip["sport"], tip["home"], tip["away"],
              tip["bet_type"], tip["selection"], tip["line"], tip["odds"], tip["unit"],
-             now.isoformat(), start_at.isoformat(), None))
+             now.isoformat(), start_at.isoformat(), None, tip["hint"]))
         db.commit()
         log.info("Zapisano typ: %s", out.replace("\n", " | "))
     except Exception:
         log.exception("Nie udało się wysłać/zapisać typu (czy bot jest adminem na kanale docelowym?)")
 
 
-async def reply(context, target_msg_id, text):
-    await context.bot.send_message(chat_id=TARGET, text=text, reply_to_message_id=target_msg_id,
-                                   allow_sending_without_reply=True)
+async def reply(context, target_msg_id, text, tip_id=None):
+    sent = await context.bot.send_message(chat_id=TARGET, text=text, reply_to_message_id=target_msg_id,
+                                          allow_sending_without_reply=True)
+    if tip_id is not None:   # zapamiętujemy wiadomość z wynikiem, żeby można ją było poprawić odpowiedzią
+        db.execute("UPDATE tips3 SET res_msg_id = ? WHERE id = ?", (sent.message_id, tip_id))
+        db.commit()
+    return sent
 
 
 async def check_results(context: ContextTypes.DEFAULT_TYPE):
     now = datetime.now(timezone.utc)
     rows = db.execute(
         "SELECT id, target_msg_id, sport, home, away, bet_type, selection, line, odds, unit, "
-        "start_at, tries, next_check FROM tips3 WHERE settled = 0").fetchall()
+        "start_at, tries, next_check, hint FROM tips3 WHERE settled = 0").fetchall()
     cache = {}
 
     for (tip_id, tmsg, sport, home, away, bet_type, sel, line, odds, unit,
-         start_at, tries, next_check) in rows:
+         start_at, tries, next_check, hint) in rows:
         try:
             start = datetime.fromisoformat(start_at)
             age = now - start
@@ -348,24 +442,37 @@ async def check_results(context: ContextTypes.DEFAULT_TYPE):
                 db.execute("UPDATE tips3 SET settled = 2 WHERE id = ?", (tip_id,))
                 db.commit()
                 await reply(context, tmsg, f"⚠️ Nie znalazłem wyniku w API: {home} vs {away}\n"
-                                           f"Rozlicz ręcznie.")
+                                           f"Rozlicz ręcznie: odpowiedz na tę wiadomość znakiem 🟢 🟠 lub 🔴.", tip_id)
                 continue
 
             if sport != "tennis" and not API_KEY:
                 continue
 
-            games = []
-            for d in {start.date().isoformat(), (start - timedelta(hours=2)).date().isoformat()}:
-                key = (sport, d)
+            # w które dni szukać: dzień startu, a jeśli w poście była data, to ona i dzień przed/po
+            # (API i serwis z typami mogą liczyć dni w różnych strefach czasowych)
+            day = timedelta(days=1)
+            dates = [start.date()]
+            if hint:
+                hd = datetime.fromisoformat(hint).date()
+                dates += [hd - day, hd, hd + day]
+            elif tries >= 2:
+                dates.append(start.date() - day)
+            dates = list(dict.fromkeys(dates))
+
+            game, flipped = None, False
+            for d in dates:   # po znalezieniu meczu nie pytamy API o kolejne dni
+                key = (sport, d.isoformat())
                 if key not in cache:
                     try:
-                        cache[key] = await asyncio.to_thread(fetch_games, sport, d)
+                        cache[key] = await asyncio.to_thread(fetch_games, sport, key[1])
                     except Exception:
                         log.exception("Błąd API")
                         cache[key] = []
-                games += cache[key]
-
-            game, flipped = find_game(sport, home, away, games)
+                game, flipped = find_game(sport, home, away, cache[key])
+                if game:
+                    break
+            log.info("Szukam wyniku: %s vs %s (%s), dni: %s -> %s", home, away, sport,
+                     [x.isoformat() for x in dates], "ZNALEZIONO" if game else "brak")
             if not game:
                 delay = timedelta(minutes=20) if tries < 6 else timedelta(hours=3)
                 db.execute("UPDATE tips3 SET tries = tries + 1, next_check = ? WHERE id = ?",
@@ -376,7 +483,7 @@ async def check_results(context: ContextTypes.DEFAULT_TYPE):
             if game["void"]:
                 db.execute("UPDATE tips3 SET settled = 1, result = 'VOID', profit = 0 WHERE id = ?", (tip_id,))
                 db.commit()
-                await reply(context, tmsg, f"⚪ ZWROT (krecz/walkower/odwołany)\n{home} vs {away}{get_stats()}")
+                await reply(context, tmsg, f"⚪ ZWROT (krecz/walkower/odwołany)\n{home} vs {away}{get_stats()}", tip_id)
                 continue
 
             hs, aws = game["sets"] if (unit == "sets" and game["sets"]) else game["main"]
@@ -392,7 +499,7 @@ async def check_results(context: ContextTypes.DEFAULT_TYPE):
             await reply(context, tmsg,
                         f"{emoji} {result}\n{home} {hs}-{aws} {away}\n"
                         f"{describe(bet_type, sel, line, unit)} @ {odds}\n"
-                        f"{profit:+.2f} {CURRENCY}{get_stats()}")
+                        f"{profit:+.2f} {CURRENCY}{get_stats()}", tip_id)
         except Exception:
             log.exception("Błąd przy rozliczaniu typu %s", tip_id)
 
